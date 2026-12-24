@@ -1,0 +1,65 @@
+name: Security checks
+
+# Tools are downloaded at their latest release every run, so new advisories show up at once.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 20 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # A merge to main scans the same commits its PR already scanned, and a
+  # Dependabot PR only touches the lockfile, so both are skipped.
+  gitleaks:
+    name: secrets in git history
+    if: github.event_name != 'push' && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          tag=$(curl -sSLI -o /dev/null -w '%{url_effective}' https://github.com/gitleaks/gitleaks/releases/latest)
+          v=${tag##*/v}
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin gitleaks
+      - name: Scan
+        run: gitleaks detect --source . --redact --no-banner --verbose --exit-code 1
+
+  osv-scanner:
+    name: vulnerable dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Skip PRs that do not touch a lockfile
+        id: gate
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && \
+             ! git diff --name-only "$BASE"...HEAD | grep -qE '(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|osv-scanner\.toml)$'; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install osv-scanner
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          curl -sSL -o osv-scanner https://github.com/google/osv-scanner/releases/latest/download/osv-scanner_linux_amd64
+          sudo install osv-scanner /usr/local/bin/osv-scanner
+      - name: Scan lockfile
+        if: steps.gate.outputs.skip != 'true'
+        run: osv-scanner scan source --recursive --format table .
